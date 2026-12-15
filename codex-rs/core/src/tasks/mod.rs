@@ -21,7 +21,6 @@ use tracing::Instrument;
 use tracing::Span;
 use tracing::field;
 use tracing::info_span;
-use tracing::trace;
 use tracing::trace_span;
 use tracing::warn;
 
@@ -276,7 +275,9 @@ impl Session {
         input: Vec<TurnInput>,
         task: T,
     ) {
-        self.abort_all_tasks(TurnAbortReason::Replaced).await;
+        let replacement = turn_context.turn_metadata_state.current_turn_trigger();
+        self.abort_tasks_from(TurnAbortReason::Replaced, replacement.as_deref())
+            .await;
         self.clear_connector_selection().await;
         self.start_task(turn_context, input, task).await;
     }
@@ -562,6 +563,14 @@ impl Session {
     }
 
     pub async fn abort_all_tasks(self: &Arc<Self>, reason: TurnAbortReason) {
+        self.abort_tasks_from(reason, None).await;
+    }
+
+    async fn abort_tasks_from(
+        self: &Arc<Self>,
+        reason: TurnAbortReason,
+        replacement: Option<&str>,
+    ) {
         let mut aborted_turn = false;
         let mut active_turn_to_clear = None;
         if let Some(mut active_turn) = self.take_active_turn(&reason).await {
@@ -572,6 +581,7 @@ impl Session {
                     task,
                     reason.clone(),
                     &active_turn.turn_state,
+                    replacement,
                     /*error*/ None,
                 )
                 .await;
@@ -631,7 +641,7 @@ impl Session {
     ) {
         let task = active_turn.task.take();
         if let Some(task) = task {
-            self.handle_task_abort(task, reason.clone(), &active_turn.turn_state, error)
+            self.handle_task_abort(task, reason.clone(), &active_turn.turn_state, None, error)
                 .await;
         }
         // Let interrupted tasks observe cancellation before dropping pending approvals, or an
@@ -880,6 +890,8 @@ impl Session {
             self.send_event(turn_context.as_ref(), event.clone()).await;
         }
 
+        // Acquire before exposing None, keep through extension queue/goal dispatch.
+        let _handoff = self.input_queue.admission.enter();
         let cleared_active_turn = {
             let mut active = self.active_turn.lock().await;
             if let Some(active_turn) = active.as_ref()
@@ -946,6 +958,7 @@ impl Session {
         task: RunningTask,
         reason: TurnAbortReason,
         turn_state: &Mutex<TurnState>,
+        replacement: Option<&str>,
         error: Option<ErrorEvent>,
     ) {
         let sub_id = task.turn_context.sub_id.clone();
@@ -955,7 +968,22 @@ impl Session {
             return;
         }
 
-        trace!(task_kind = ?task.kind, sub_id, "aborting running task");
+        let shutting_down = self.teardown_in_progress().await;
+        let trigger = task.turn_context.turn_metadata_state.current_turn_trigger();
+        let initiator = match (&reason, shutting_down, replacement) {
+            (_, true, _) => "teardown",
+            (TurnAbortReason::Replaced, false, Some("goal")) => "goal_continuation",
+            (TurnAbortReason::Replaced, ..) => "replacement",
+            (TurnAbortReason::Interrupted, ..) => "interrupt",
+            (TurnAbortReason::ReviewEnded, ..) => "review",
+            (TurnAbortReason::BudgetLimited, ..) => "budget",
+        };
+        task.turn_context.session_telemetry.counter(
+            "codex.turn.abort",
+            1,
+            &[("initiator", initiator)],
+        );
+        tracing::info!(task_kind = ?task.kind, sub_id, initiator, ?reason, ?trigger, "aborting running task");
         task.cancellation_token.cancel();
         if reason == TurnAbortReason::Interrupted
             && task

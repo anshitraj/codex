@@ -91,8 +91,24 @@ pub(crate) struct TurnInputQueue {
     items: Vec<TurnInput>,
 }
 
+/// Shared admission protects task reservations, dispatch, and the terminal-event
+/// handoff. Exclusivity only fences idle shutdown. It never grants writer ownership.
+#[derive(Default)]
+pub(crate) struct IdleAdmission(std::sync::Arc<tokio::sync::RwLock<()>>);
+
+impl IdleAdmission {
+    pub(crate) fn enter(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        self.0.clone().try_read_owned().ok()
+    }
+
+    pub(crate) fn try_unload(&self) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        self.0.clone().try_write_owned().ok()
+    }
+}
+
 /// Session-scoped pending input storage and active-turn mailbox delivery coordination.
 pub(crate) struct InputQueue {
+    pub(crate) admission: IdleAdmission,
     activity_tx: watch::Sender<InputQueueActivity>,
     controller: Option<(ThreadId, Arc<dyn AgentControl>, watch::Receiver<bool>)>,
     mailbox_pending_mails: Mutex<VecDeque<PendingMailboxCommunication>>,
@@ -109,6 +125,7 @@ impl InputQueue {
         let (activity_tx, _) = watch::channel(InputQueueActivity::Mailbox);
         Self {
             activity_tx,
+            admission: IdleAdmission::default(),
             controller: None,
             mailbox_pending_mails: Mutex::new(VecDeque::new()),
         }
@@ -807,4 +824,22 @@ mod tests {
             .await;
         assert!(input_queue.has_trigger_turn_mailbox_items().await);
     }
+}
+
+#[tokio::test]
+async fn dispatch_excludes_eviction_and_eviction_rejects_new_dispatch() {
+    let admission = std::sync::Arc::new(IdleAdmission::default());
+    let dispatch = admission.enter().expect("dispatch");
+    let other = admission.clone();
+    assert!(
+        tokio::spawn(async move { other.try_unload().is_none() })
+            .await
+            .unwrap()
+    );
+    drop(dispatch);
+    let teardown = admission.try_unload().expect("idle");
+    assert!(admission.enter().is_none());
+    assert!(admission.try_unload().is_none());
+    drop(teardown);
+    assert!(admission.enter().is_some());
 }

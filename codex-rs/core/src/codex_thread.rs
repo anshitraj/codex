@@ -316,6 +316,24 @@ impl CodexThread {
         Some(task.turn_context.capture_current_model_info().slug.clone())
     }
 
+    /// Only opportunistic eviction needs this permit. Explicit shutdown remains unconditional.
+    /// Hold it until shutdown completes, including any asynchronous cleanup.
+    pub async fn try_begin_idle_unload(&self) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        let guard = self.session.input_queue.admission.try_unload()?;
+        let active = self.session.active_turn.try_lock().ok()?.is_some();
+        if active || self.session.input_queue.has_pending_mailbox_items().await {
+            return None;
+        }
+        Some(guard)
+    }
+
+    /// Prevent idle teardown while a queue head is being selected and submitted.
+    pub fn try_begin_queue_dispatch(&self) -> CodexResult<tokio::sync::OwnedRwLockReadGuard<()>> {
+        self.session.input_queue.admission.enter().ok_or_else(|| {
+            CodexErr::InvalidRequest("thread is unloading; resume before dispatch".into())
+        })
+    }
+
     pub async fn shutdown_and_wait(&self) -> CodexResult<()> {
         self.io.shutdown_and_wait().await
     }
@@ -366,6 +384,9 @@ impl CodexThread {
     }
 
     pub async fn emit_thread_idle_lifecycle_if_idle(&self, cause: ThreadIdleCause) {
+        let Some(_admission) = self.session.input_queue.admission.enter() else {
+            return;
+        };
         self.session.emit_thread_idle_lifecycle_if_idle(cause).await;
     }
 
@@ -589,6 +610,9 @@ impl CodexThread {
         request: impl Into<WithTurnExtensionData<TurnInputRequest>>,
         mode: TurnInputMode,
     ) -> CodexResult<TurnInputSubmission> {
+        let _admission = self.session.input_queue.admission.enter().ok_or_else(|| {
+            CodexErr::InvalidRequest("thread is unloading; retry after resume".into())
+        })?;
         if !matches!(mode, TurnInputMode::Steer { .. }) {
             self.ensure_execution_capacity_for_turn_start(
                 self.session.services.agent_control.as_ref(),

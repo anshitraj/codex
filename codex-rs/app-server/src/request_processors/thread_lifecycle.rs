@@ -6,6 +6,7 @@ use codex_extension_api::ThreadIdleCause;
 use codex_protocol::config_types::MultiAgentMode;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SessionSource;
+use tokio::time::Instant;
 
 #[derive(Clone)]
 pub(super) struct ListenerTaskContext {
@@ -85,7 +86,16 @@ impl UnloadingState {
 
     fn note_thread_activity_observed(&mut self) {
         if !self.is_active.0 {
-            self.is_active = (false, Instant::now());
+            // A stale status watch and zero delay must not create a busy loop.
+            let now = Instant::now();
+            self.is_active = (
+                false,
+                if self.delay.is_zero() {
+                    now + Duration::from_millis(25)
+                } else {
+                    now
+                },
+            );
         }
     }
 
@@ -101,7 +111,7 @@ impl UnloadingState {
             }
             let unloading_sleep = async {
                 if let Some(target) = unloading_target {
-                    tokio::time::sleep_until(target.into()).await;
+                    tokio::time::sleep_until(target).await;
                 } else {
                     futures::future::pending::<()>().await;
                 }
@@ -524,11 +534,27 @@ pub(super) async fn ensure_listener_task_running(
                         pending_thread_unloads.lock().await.remove(&conversation_id);
                         return;
                     }
+                    let Some(permit) = conversation.try_begin_idle_unload().await else {
+                        pending_thread_unloads.lock().await.remove(&conversation_id);
+                        unloading_state.note_thread_activity_observed();
+                        continue;
+                    };
+                    // Subscriber and listener identity may have changed during admission.
+                    if !unloading_state.should_unload_now()
+                        || !thread_state_manager.remove_unsubscribed_listener(
+                            conversation_id, &thread_state, listener_generation,
+                        ).await
+                    {
+                        pending_thread_unloads.lock().await.remove(&conversation_id);
+                        unloading_state.note_thread_activity_observed();
+                        continue;
+                    }
+                    crate::thread_state::TeardownInitiator::IdleUnload.record(conversation_id);
                     unload_thread_without_subscribers(
                         thread_manager.clone(),
                         outgoing_for_task.clone(),
                         pending_thread_unloads.clone(),
-                        thread_state_manager.clone(),
+                        permit,
                         thread_watch_manager.clone(),
                         conversation_id,
                         conversation.clone(),
@@ -560,7 +586,7 @@ pub(super) async fn unload_thread_without_subscribers(
     thread_manager: Arc<ThreadManager>,
     outgoing: Arc<OutgoingMessageSender>,
     pending_thread_unloads: PendingThreadUnloads,
-    thread_state_manager: ThreadStateManager,
+    permit: tokio::sync::OwnedRwLockWriteGuard<()>,
     thread_watch_manager: ThreadWatchManager,
     thread_id: ThreadId,
     thread: Arc<CodexThread>,
@@ -572,9 +598,9 @@ pub(super) async fn unload_thread_without_subscribers(
     outgoing
         .cancel_requests_for_thread(thread_id, /*error*/ None)
         .await;
-    thread_state_manager.remove_thread_state(thread_id).await;
 
     tokio::spawn(async move {
+        let _permit = permit;
         // The deadline bounds our warning, not background cleanup. Keep polling the
         // same future so even delayed shutdown submission can eventually finish.
         let shutdown = thread.shutdown_and_wait();

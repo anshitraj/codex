@@ -371,6 +371,7 @@ impl QueuedItemService {
         queued_item_id: Option<String>,
         trace: Option<W3cTraceContext>,
     ) -> Result<StartIfIdleSubmission, QueueServiceError> {
+        let _admission = thread.try_begin_queue_dispatch()?;
         let thread_id = thread.startup_metadata().thread_id;
         let _dispatch_guard = self.dispatch_guard(thread_id).await;
         let item = self
@@ -410,6 +411,7 @@ impl QueuedItemService {
             return Ok(());
         };
 
+        let _admission = thread.try_begin_queue_dispatch()?;
         loop {
             let Some(record) = self
                 .queue

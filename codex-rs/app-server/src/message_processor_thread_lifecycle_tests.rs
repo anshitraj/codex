@@ -510,6 +510,120 @@ async fn disconnected_v2_child_lifecycle(unload_delay_secs: u64, ephemeral: bool
     result
 }
 
+#[test_case(0; "zero_retention")]
+#[test_case(1; "positive_retention")]
+#[tokio::test]
+async fn last_subscriber_cannot_abort_a_running_turn(delay: u64) -> Result<()> {
+    let (release, gate) = oneshot::channel();
+    let (server, _done) = start_streaming_sse_server(vec![vec![StreamingSseChunk {
+        gate: Some(gate),
+        body: responses::sse(vec![
+            responses::ev_response_created("active"),
+            responses::ev_assistant_message("response", "done"),
+            responses::ev_completed("active"),
+        ]),
+    }]])
+    .await;
+    let home = TempDir::new()?;
+    MockResponsesConfig::new(server.uri())
+        .with_root_config(&format!("thread_unload_delay_secs = {delay}"))
+        .write(home.path())?;
+    let config = Arc::new(
+        ConfigBuilder::default()
+            .codex_home(home.path().to_path_buf())
+            .build()
+            .await?,
+    );
+    let auth = AuthManager::shared_from_config(config.as_ref(), false).await?;
+    let (processor, mut outgoing) = build_test_processor(config, auth).await;
+    let conn = ConnectionId(42);
+    let owner = Arc::new(ConnectionSessionState::new(ConnectionOrigin::WebSocket));
+    send_request(&processor, conn, &owner, json!({"id":1, "method":"initialize", "params":{
+        "clientInfo":{"name":"test-client","version":"1"}, "capabilities":{"experimentalApi":true}
+    }})).await;
+    let _: InitializeResponse = read_response_from(&mut outgoing, conn, 1).await;
+    processor
+        .connection_initialized(conn, owner.request_attestation())
+        .await;
+    send_request(
+        &processor,
+        conn,
+        &owner,
+        json!({"id":2,"method":"thread/start","params":{}}),
+    )
+    .await;
+    let thread: ThreadStartResponse = read_response_from(&mut outgoing, conn, 2).await;
+    let id = thread.thread.id;
+    let tid = codex_protocol::ThreadId::from_string(&id).expect("thread id");
+    send_request(
+        &processor,
+        conn,
+        &owner,
+        json!({"id":3, "method":"turn/start","params":{
+            "threadId":id,"input":[{"type":"text","text":"hold"}]
+        }}),
+    )
+    .await;
+    let started: TurnStartResponse = read_response_from(&mut outgoing, conn, 3).await;
+    timeout(Duration::from_secs(10), server.wait_for_request_count(1)).await?;
+
+    let manager = &processor.thread_processor.thread_manager;
+    let running = manager.get_thread(tid).await?;
+    processor.connection_closed(conn, &owner).await;
+    tokio::task::yield_now().await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(delay + 1)).await;
+    tokio::task::yield_now().await;
+    tokio::time::resume();
+    assert!(running.try_begin_idle_unload().await.is_none());
+    assert!(running.current_turn_model(&started.turn.id).await.is_some());
+    // Two independent contenders must both observe the same original writer.
+    let contender = || {
+        codex_core::TurnInputRequest::user_input(vec![
+            codex_protocol::user_input::UserInput::Text {
+                text: "must stay queued".to_owned(),
+                text_elements: Vec::new(),
+            },
+        ])
+    };
+    let (left, right) = tokio::join!(
+        running.start_turn_if_idle(contender()),
+        running.start_turn_if_idle(contender()),
+    );
+    for result in [left?, right?] {
+        assert!(matches!(
+            result,
+            codex_core::StartIfIdleSubmission::NotSubmitted {
+                reason: codex_protocol::turn_input::NotSubmittedReason::NotIdle,
+            }
+        ));
+    }
+    assert!(running.current_turn_model(&started.turn.id).await.is_some());
+    assert!(Arc::ptr_eq(&running, &manager.get_thread(tid).await?));
+    let dispatch = running.try_begin_queue_dispatch()?;
+    release.send(()).expect("provider still waiting");
+    timeout(Duration::from_secs(10), async {
+        while running.current_turn_model(&started.turn.id).await.is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(running.try_begin_idle_unload().await.is_none());
+    assert!(Arc::ptr_eq(&running, &manager.get_thread(tid).await?));
+    drop(dispatch);
+    timeout(Duration::from_secs(10), async {
+        while manager.get_thread(tid).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    drop(outgoing);
+    processor.clear_runtime_references();
+    processor.shutdown_threads().await;
+    server.shutdown().await;
+    Ok(())
+}
+
 async fn send_request(
     processor: &Arc<MessageProcessor>,
     connection_id: ConnectionId,

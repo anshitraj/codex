@@ -233,6 +233,11 @@ pub(super) async fn handle(
     mode: TurnInputMode,
     submission_id: String,
 ) -> CodexResult<TurnInputSubmission> {
+    let Some(_admission) = session.input_queue.admission.enter() else {
+        return Ok(TurnInputSubmission::NotSubmitted {
+            reason: NotSubmittedReason::ServerDraining,
+        });
+    };
     let request = request.into();
     let result = match mode {
         TurnInputMode::StartOrSteer => start_or_steer(session, request, submission_id).await,
@@ -684,6 +689,10 @@ async fn steer(
 }
 
 impl Session {
+    pub(crate) async fn teardown_in_progress(&self) -> bool {
+        self.state.lock().await.shutting_down
+    }
+
     /// Called under the active-turn lock when registering a task (or a realtime transcript turn).
     pub(crate) async fn record_started_turn(
         &self,
@@ -704,6 +713,7 @@ impl Session {
     pub(crate) async fn reserve_pending_work_turn(
         &self,
     ) -> Option<(Arc<tokio::sync::Mutex<TurnState>>, TurnStartOptions)> {
+        let _admission = self.input_queue.admission.enter()?;
         let mut active_turn = self.active_turn.lock().await;
         if active_turn.is_some() {
             return None;

@@ -33,6 +33,29 @@ use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tracing::error;
 
+/// Stable lifecycle labels. LastSubscriber is a signal, not permission to abort.
+/// ExplicitClose includes a host-requested thread reset. IdleUnload requires
+/// a core admission permit. ServerShutdown is process-wide listener cleanup.
+#[derive(Clone, Copy)]
+pub(crate) enum TeardownInitiator {
+    LastSubscriber,
+    ExplicitClose,
+    IdleUnload,
+    ServerShutdown,
+}
+
+impl TeardownInitiator {
+    pub(crate) fn record(self, thread_id: ThreadId) {
+        let (initiator, reason) = match self {
+            Self::LastSubscriber => ("subscriber", "last_subscriber_closed"),
+            Self::ExplicitClose => ("host", "explicit_thread_close"),
+            Self::IdleUnload => ("idle_timer", "idle_unload"),
+            Self::ServerShutdown => ("app_server", "server_shutdown"),
+        };
+        tracing::info!(%thread_id, initiator, reason, "thread lifecycle transition");
+    }
+}
+
 type PendingInterruptQueue = Vec<ConnectionRequestId>;
 
 // Removing an unload entry drops its sender and wakes deferred listener attachment.
@@ -477,6 +500,7 @@ impl ThreadStateManager {
     }
 
     pub(crate) async fn remove_thread_state(&self, thread_id: ThreadId) {
+        TeardownInitiator::ExplicitClose.record(thread_id);
         let thread_state = {
             let mut state = self.state.lock().await;
             let thread_state = state
@@ -541,6 +565,7 @@ impl ThreadStateManager {
         };
 
         for (thread_id, thread_state) in thread_states {
+            TeardownInitiator::ServerShutdown.record(thread_id);
             self.unregister_listener_command_tx(thread_id);
             let mut thread_state = thread_state.lock().await;
             tracing::debug!(
@@ -580,7 +605,11 @@ impl ThreadStateManager {
                 }
             }
             if let Some(thread_entry) = state.threads.get_mut(&thread_id) {
-                thread_entry.connection_ids.remove(&connection_id);
+                if thread_entry.connection_ids.remove(&connection_id)
+                    && thread_entry.connection_ids.is_empty()
+                {
+                    TeardownInitiator::LastSubscriber.record(thread_id);
+                }
                 thread_entry.update_has_connections();
             }
         };
@@ -658,7 +687,11 @@ impl ThreadStateManager {
                 .unwrap_or_default();
             for thread_id in &thread_ids {
                 if let Some(thread_entry) = state.threads.get_mut(thread_id) {
-                    thread_entry.connection_ids.remove(&connection_id);
+                    if thread_entry.connection_ids.remove(&connection_id)
+                        && thread_entry.connection_ids.is_empty()
+                    {
+                        TeardownInitiator::LastSubscriber.record(*thread_id);
+                    }
                     thread_entry.update_has_connections();
                 }
             }
