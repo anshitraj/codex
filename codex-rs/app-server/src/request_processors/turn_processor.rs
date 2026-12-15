@@ -176,6 +176,7 @@ impl TurnRequestProcessor {
 
     pub(crate) async fn turn_start(
         &self,
+        remote_queue: Option<&ThreadQueueRequestProcessor>,
         request_id: ConnectionRequestId,
         params: TurnStartParams,
         app_server_client_name: Option<String>,
@@ -183,6 +184,7 @@ impl TurnRequestProcessor {
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         validate_user_input_image_urls(&params.input)?;
         self.turn_start_inner(
+            remote_queue,
             request_id,
             params,
             app_server_client_name,
@@ -257,11 +259,12 @@ impl TurnRequestProcessor {
 
     pub(crate) async fn turn_steer(
         &self,
+        remote_queue: Option<&ThreadQueueRequestProcessor>,
         request_id: &ConnectionRequestId,
         params: TurnSteerParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         validate_user_input_image_urls(&params.input)?;
-        self.turn_steer_inner(request_id, params)
+        self.turn_steer_inner(remote_queue, request_id, params)
             .await
             .map(|response| Some(response.into()))
     }
@@ -522,8 +525,59 @@ impl TurnRequestProcessor {
         Ok(())
     }
 
+    /// Returns the original active turn for a committed follow-up (including a
+    /// retry after dispatch), or None for a new, idle turn/start.
+    async fn queue_remote_input(
+        queue: &ThreadQueueRequestProcessor,
+        thread_id: ThreadId,
+        thread: &CodexThread,
+        input: &TurnInput,
+        expected: Option<&str>,
+        unsupported_context: bool,
+    ) -> Result<Option<(String, String)>, JSONRPCErrorError> {
+        use sha2::Digest;
+        let active = thread
+            .remote_followup_target()
+            .await
+            .map_err(|e| invalid_request(e.to_string()))?;
+        let target = active.filter(|(id, _)| expected.is_none_or(|wanted| wanted == id));
+        let TurnInput::UserInput {
+            client_id: Some(id),
+            ..
+        } = input
+        else {
+            if target.is_none() && expected.is_none() {
+                return Ok(None);
+            }
+            return Err(invalid_request(
+                "remote follow-ups require clientUserMessageId",
+            ));
+        };
+        if id.trim().is_empty() {
+            return Err(invalid_request("clientUserMessageId must not be blank"));
+        }
+        if target.is_some() && unsupported_context {
+            return Err(invalid_request(
+                "queued follow-ups require plain input without per-turn overrides",
+            ));
+        }
+        let bytes =
+            serde_json::to_vec(&(expected, input)).map_err(|e| internal_error(e.to_string()))?;
+        let fingerprint = format!("{:x}", sha2::Sha256::digest(bytes));
+        let receipt = queue
+            .service()?
+            .remote_followup(thread_id, input.clone(), fingerprint, target)
+            .await
+            .map_err(super::thread_queue_processor::queue_error)?;
+        if expected.is_some() && receipt.is_none() {
+            return Err(invalid_request("no matching active turn to steer"));
+        }
+        Ok(receipt)
+    }
+
     async fn turn_start_inner(
         &self,
+        remote_queue: Option<&ThreadQueueRequestProcessor>,
         request_id: ConnectionRequestId,
         params: TurnStartParams,
         app_server_client_name: Option<String>,
@@ -589,6 +643,29 @@ impl TurnRequestProcessor {
         .inspect_err(|error| {
             self.track_error_response(&request_id, error, /*error_type*/ None);
         })?;
+        let has_overrides = params
+            .additional_context
+            .as_ref()
+            .is_some_and(|v| !v.is_empty())
+            || params.output_schema.is_some()
+            || params.cwd.is_some()
+            || params.runtime_workspace_roots.is_some()
+            || params.environments.is_some()
+            || params.permissions.is_some()
+            || params.sandbox_policy.is_some()
+            || params.approval_policy.is_some()
+            || params.approvals_reviewer.is_some()
+            || params.disabled_plugin_ids.is_some()
+            || params.model.is_some()
+            || params.effort.is_some()
+            || params.summary.is_some()
+            || params.service_tier.is_some()
+            || params.service_tier_for_turn.is_some()
+            || params.personality.is_some()
+            || params.collaboration_mode.is_some()
+            || params.cyber_access_program.is_some()
+            || params.parent_turn_id.is_some()
+            || params.root_turn_id.is_some();
         let runtime_workspace_roots = params
             .runtime_workspace_roots
             .map(resolve_runtime_workspace_roots);
@@ -658,30 +735,58 @@ impl TurnRequestProcessor {
             )
             .await?;
 
-        let submission = thread
-            .start_or_steer_turn(
-                TurnInputRequest::new(input)
-                    .with_thread_settings(thread_settings)
-                    .on_start(TurnStartOptions {
-                        turn_trigger: params.turn_trigger,
-                        parent_turn_id: params.parent_turn_id,
-                        initiating_agent_path: None,
-                        root_turn_id: params.root_turn_id,
-                        final_output_json_schema: params.output_schema,
-                        service_tier: params.service_tier_for_turn,
-                        cyber_access_program: params.cyber_access_program.map(Into::into),
-                    })
-                    .with_additional_context(additional_context)
-                    .with_responses_metadata(params.responsesapi_client_metadata)
-                    .with_responses_metadata_patch(params.responsesapi_client_metadata_patch)
-                    .with_trace(self.request_trace_context(&request_id).await),
-            )
-            .await
-            .map_err(|err| {
-                let error = internal_error(format!("failed to submit turn input: {err}"));
-                self.track_error_response(&request_id, &error, /*error_type*/ None);
-                error
-            })?;
+        let queued = if let Some(queue) = remote_queue.filter(|_| turn_has_input) {
+            Self::queue_remote_input(queue, thread_id, &thread, &input, None, has_overrides).await?
+        } else {
+            None
+        };
+        let request = TurnInputRequest::new(input)
+            .with_thread_settings(thread_settings)
+            .on_start(TurnStartOptions {
+                turn_trigger: params.turn_trigger,
+                parent_turn_id: params.parent_turn_id,
+                initiating_agent_path: None,
+                root_turn_id: params.root_turn_id,
+                final_output_json_schema: params.output_schema,
+                service_tier: params.service_tier_for_turn,
+                cyber_access_program: params.cyber_access_program.map(Into::into),
+            })
+            .with_additional_context(additional_context)
+            .with_responses_metadata(params.responsesapi_client_metadata)
+            .with_responses_metadata_patch(params.responsesapi_client_metadata_patch)
+            .with_trace(self.request_trace_context(&request_id).await);
+        let submission = if let Some((turn_id, root_turn_id)) = queued {
+            // Preserve the v2 response shape without mutating the running model call.
+            Ok(TurnInputSubmission::Steered {
+                turn_id,
+                root_turn_id,
+            })
+        } else if remote_queue.is_some() && turn_has_input {
+            // If another writer wins after our idle snapshot, fail rather than
+            // silently falling through to in-memory steering.
+            thread
+                .start_turn_if_idle(request)
+                .await
+                .map(|result| match result {
+                    codex_core::StartIfIdleSubmission::Started {
+                        turn_id,
+                        root_turn_id,
+                    } => TurnInputSubmission::Started {
+                        turn_id,
+                        root_turn_id,
+                    },
+                    codex_core::StartIfIdleSubmission::NotSubmitted { reason } => {
+                        TurnInputSubmission::NotSubmitted { reason }
+                    }
+                })
+        } else {
+            thread.start_or_steer_turn(request).await
+        }
+        .map_err(|err| {
+            let error = internal_error(format!("failed to submit turn input: {err}"));
+            self.track_error_response(&request_id, &error, /*error_type*/ None);
+            error
+        })?;
         let (turn_id, root_turn_id, started) = match submission {
             TurnInputSubmission::Started {
                 turn_id,
@@ -1044,15 +1149,16 @@ impl TurnRequestProcessor {
 
     async fn turn_steer_inner(
         &self,
+        remote_queue: Option<&ThreadQueueRequestProcessor>,
         request_id: &ConnectionRequestId,
         params: TurnSteerParams,
     ) -> Result<TurnSteerResponse, JSONRPCErrorError> {
-        let (_, thread) = self
-            .load_thread(&params.thread_id)
-            .await
-            .inspect_err(|error| {
-                self.track_error_response(request_id, error, /*error_type*/ None);
-            })?;
+        let (thread_id, thread) =
+            self.load_thread(&params.thread_id)
+                .await
+                .inspect_err(|error| {
+                    self.track_error_response(request_id, error, /*error_type*/ None);
+                })?;
         self.ensure_direct_input_allowed(request_id, thread.as_ref())
             .await?;
         self.config_manager
@@ -1082,15 +1188,29 @@ impl TurnRequestProcessor {
             .collect();
         let additional_context = map_additional_context(params.additional_context);
 
+        let input = TurnInput::UserInput {
+            content: mapped_items,
+            client_id: params.client_user_message_id,
+        };
+        if let Some(queue) = remote_queue {
+            let (turn_id, _) = Self::queue_remote_input(
+                queue,
+                thread_id,
+                &thread,
+                &input,
+                Some(&params.expected_turn_id),
+                !additional_context.is_empty(),
+            )
+            .await?
+            .ok_or_else(|| invalid_request("no matching active turn to steer"))?;
+            return Ok(TurnSteerResponse { turn_id });
+        }
         let submission = thread
             .steer_turn(
-                TurnInputRequest::new(TurnInput::UserInput {
-                    content: mapped_items,
-                    client_id: params.client_user_message_id,
-                })
-                .with_additional_context(additional_context)
-                .with_responses_metadata(params.responsesapi_client_metadata)
-                .with_responses_metadata_patch(params.responsesapi_client_metadata_patch),
+                TurnInputRequest::new(input)
+                    .with_additional_context(additional_context)
+                    .with_responses_metadata(params.responsesapi_client_metadata)
+                    .with_responses_metadata_patch(params.responsesapi_client_metadata_patch),
                 params.expected_turn_id,
             )
             .await

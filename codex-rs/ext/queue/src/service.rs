@@ -279,6 +279,40 @@ impl QueuedItemService {
         Ok(item)
     }
 
+    /// Serialize with the existing dispatcher. Never launch a second writer.
+    pub async fn remote_followup(
+        &self,
+        thread_id: ThreadId,
+        input: TurnInput,
+        fingerprint: String,
+        target: Option<(String, String)>,
+    ) -> Result<Option<(String, String)>, QueueServiceError> {
+        let TurnInput::UserInput {
+            client_id: Some(id),
+            ..
+        } = &input
+        else {
+            return Err(QueueServiceError::InvalidInput);
+        };
+        if id.trim().is_empty() {
+            return Err(QueueServiceError::InvalidInput);
+        }
+        let id = id.clone();
+        let input = prepare_queued_user_input(input).await?;
+        let payload = serde_json::to_string(&input)?;
+        let receipt = {
+            let _guard = self.dispatch_guard(thread_id).await;
+            self.queue
+                .remote_followup(thread_id, id, fingerprint, payload, target)
+                .await?
+        };
+        if receipt.is_some() {
+            self.emit_changed(thread_id);
+            self.wake_if_loaded(thread_id).await;
+        }
+        Ok(receipt)
+    }
+
     pub async fn list(&self, thread_id: ThreadId) -> Result<Vec<QueuedItem>, QueueServiceError> {
         self.list_page(thread_id, /*offset*/ 0, MAX_QUEUE_ITEMS)
             .await

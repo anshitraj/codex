@@ -244,7 +244,7 @@ impl ThreadQueueRequestProcessor {
         })
     }
 
-    fn service(&self) -> Result<&QueuedItemService, JSONRPCErrorError> {
+    pub(super) fn service(&self) -> Result<&QueuedItemService, JSONRPCErrorError> {
         self.service
             .as_deref()
             .ok_or_else(|| invalid_request("user message queue is unavailable"))

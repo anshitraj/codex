@@ -1089,6 +1089,12 @@ impl MessageProcessor {
         let app_server_client_name = session.app_server_client_name().map(str::to_string);
         let client_version = session.client_version().map(str::to_string);
         let client_mcp_extensions = session.client_mcp_extensions();
+        // Use authenticated transport origin, never a self-reported client name.
+        let remote_queue = (matches!(
+            session.origin,
+            crate::transport::ConnectionOrigin::RemoteControl
+        ) && std::env::var("CODEX_REMOTE_LEGACY_STEER").as_deref() != Ok("1"))
+        .then_some(&self.thread_queue_processor);
         let request_id = ConnectionRequestId {
             connection_id,
             request_id: codex_request.id().clone(),
@@ -1653,6 +1659,7 @@ impl MessageProcessor {
             ClientRequest::TurnStart { params, .. } => {
                 self.turn_processor
                     .turn_start(
+                        remote_queue,
                         request_id.clone(),
                         params,
                         app_server_client_name.clone(),
@@ -1666,7 +1673,9 @@ impl MessageProcessor {
                     .await
             }
             ClientRequest::TurnSteer { params, .. } => {
-                self.turn_processor.turn_steer(&request_id, params).await
+                self.turn_processor
+                    .turn_steer(remote_queue, &request_id, params)
+                    .await
             }
             ClientRequest::TurnSettingsUpdate { params, .. } => {
                 self.turn_processor

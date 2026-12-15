@@ -106,6 +106,70 @@ impl SqliteQueueStore {
         QueuedUserSubmissionRecord::try_from_row(&row)
     }
 
+    /// Commit the FIFO row and its replay receipt together. A missing target means
+    /// lookup only (e.g. the original turn finished before the client retried).
+    pub async fn remote_followup(
+        &self,
+        thread_id: ThreadId,
+        client_id: &str,
+        fingerprint: &str,
+        payload: &str,
+        target: Option<(String, String)>,
+    ) -> anyhow::Result<Option<(String, String)>> {
+        let mut tx = self.pool.begin_immediate().await?;
+        let key = thread_id.to_string();
+        let prior = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT fingerprint, turn_id, root_turn_id FROM remote_followup_receipts
+             WHERE thread_id = ? AND client_id = ?",
+        )
+        .bind(&key)
+        .bind(client_id)
+        .fetch_optional(tx.as_mut())
+        .await?;
+        if let Some((original, turn, root)) = prior {
+            anyhow::ensure!(
+                original == fingerprint,
+                "clientUserMessageId reused for different input"
+            );
+            tx.commit().await?;
+            return Ok(Some((turn, root)));
+        }
+        let Some((turn, root)) = target else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let now = datetime_to_epoch_millis(Utc::now());
+        let inserted = sqlx::query(
+            "INSERT INTO queued_items
+                (id, thread_id, payload_json, queue_order, created_at_ms, updated_at_ms)
+             SELECT ?, ?, ?, COALESCE(MAX(queue_order), -1) + 1, ?, ?
+             FROM queued_items WHERE thread_id = ? HAVING COUNT(*) < ?",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(&key)
+        .bind(payload)
+        .bind(now)
+        .bind(now)
+        .bind(&key)
+        .bind(i64::try_from(MAX_QUEUE_ITEMS)?)
+        .execute(tx.as_mut())
+        .await?;
+        anyhow::ensure!(inserted.rows_affected() == 1, "queue is full");
+        sqlx::query(
+            "INSERT INTO remote_followup_receipts
+             (thread_id, client_id, fingerprint, turn_id, root_turn_id) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&key)
+        .bind(client_id)
+        .bind(fingerprint)
+        .bind(&turn)
+        .bind(&root)
+        .execute(tx.as_mut())
+        .await?;
+        tx.commit().await?;
+        Ok(Some((turn, root)))
+    }
+
     pub async fn list_page(
         &self,
         thread_id: ThreadId,

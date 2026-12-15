@@ -12,6 +12,22 @@ use crate::ThreadStoreFuture;
 
 /// Storage-neutral persistence for ordered, thread-scoped user messages.
 pub trait QueueStore: Send + Sync {
+    /// Backends without transactional receipts must never acknowledge remote input.
+    fn remote_followup(
+        &self,
+        _thread_id: ThreadId,
+        _client_id: String,
+        _fingerprint: String,
+        _payload: String,
+        _target: Option<(String, String)>,
+    ) -> ThreadStoreFuture<'_, Option<(String, String)>> {
+        Box::pin(async {
+            Err(ThreadStoreError::Internal {
+                message: "durable remote input requires queue receipts".into(),
+            })
+        })
+    }
+
     /// Return a stable revision that changes when another connection updates the queue.
     fn change_version(&self) -> ThreadStoreFuture<'_, i64>;
 
@@ -82,6 +98,24 @@ where
 }
 
 impl QueueStore for LocalQueueStore {
+    fn remote_followup(
+        &self,
+        thread_id: ThreadId,
+        client_id: String,
+        fingerprint: String,
+        payload: String,
+        target: Option<(String, String)>,
+    ) -> ThreadStoreFuture<'_, Option<(String, String)>> {
+        Box::pin(async move {
+            self.queue()
+                .remote_followup(thread_id, &client_id, &fingerprint, &payload, target)
+                .await
+                .map_err(|error| ThreadStoreError::Internal {
+                    message: format!("remote queue transaction failed: {error}"),
+                })
+        })
+    }
+
     fn change_version(&self) -> ThreadStoreFuture<'_, i64> {
         queue_future(self.queue().change_version())
     }

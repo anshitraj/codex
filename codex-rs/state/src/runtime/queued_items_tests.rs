@@ -276,3 +276,40 @@ async fn concurrent_inserts_enforce_the_queue_limit() {
             .len()
     );
 }
+
+#[tokio::test]
+async fn remote_receipts_outlive_dispatch_and_deduplicate_across_connections() {
+    let (db, tid) = runtime_with_thread().await;
+    let other = StateRuntime::init(db.sqlite().clone(), "test-provider".to_string())
+        .await
+        .unwrap();
+    let a = db.thread_queue();
+    let b = other.thread_queue();
+    let target = Some(("active".to_owned(), "root".to_owned()));
+    let (one, retry) = tokio::join!(
+        a.remote_followup(tid, "1", "hash", "first", target.clone()),
+        b.remote_followup(tid, "1", "hash", "first", target.clone())
+    );
+    assert_eq!(one.unwrap(), target);
+    assert_eq!(retry.unwrap(), target);
+    b.remote_followup(tid, "2", "second-hash", "second", target.clone())
+        .await
+        .unwrap();
+    let rows = a.list_page(tid, 0, 8).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].payload, "first");
+    assert_eq!(rows[1].payload, "second");
+    a.delete(tid, &rows[0].id).await.unwrap();
+    assert_eq!(
+        b.remote_followup(tid, "1", "hash", "first", None)
+            .await
+            .unwrap(),
+        target
+    );
+    assert!(
+        a.remote_followup(tid, "1", "changed", "bad", target)
+            .await
+            .is_err()
+    );
+    assert_eq!(b.list_page(tid, 0, 8).await.unwrap().len(), 1);
+}

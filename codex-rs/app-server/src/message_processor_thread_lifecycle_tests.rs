@@ -527,3 +527,97 @@ async fn send_request(
         )
         .await;
 }
+
+#[test_case("turn/steer"; "durable_steers")]
+#[test_case("turn/start"; "durable_starts")]
+#[tokio::test]
+async fn remote_followups_commit_before_ack(method: &str) -> Result<()> {
+    let delay = 30;
+    let (release, gate) = oneshot::channel();
+    let (server, _done) = start_streaming_sse_server(vec![vec![StreamingSseChunk {
+        gate: Some(gate),
+        body: responses::sse(vec![
+            responses::ev_response_created("active"),
+            responses::ev_assistant_message("response", "done"),
+            responses::ev_completed("active"),
+        ]),
+    }]])
+    .await;
+    let home = TempDir::new()?;
+    MockResponsesConfig::new(server.uri())
+        .with_root_config(&format!("thread_unload_delay_secs = {delay}"))
+        .write(home.path())?;
+    let config = Arc::new(
+        ConfigBuilder::default()
+            .codex_home(home.path().to_path_buf())
+            .build()
+            .await?,
+    );
+    let auth = AuthManager::shared_from_config(config.as_ref(), false).await?;
+    let db = codex_rollout::state_db::try_init(&config).await?;
+    let (processor, mut outgoing) =
+        super::message_processor_tracing_tests::build_test_processor_with_db(
+            config,
+            auth,
+            Some(db.clone()),
+        )
+        .await;
+    let conn = ConnectionId(42);
+    let owner = Arc::new(ConnectionSessionState::new(ConnectionOrigin::RemoteControl));
+    send_request(&processor, conn, &owner, json!({"id":1, "method":"initialize", "params":{
+        "clientInfo":{"name":"test-client","version":"1"}, "capabilities":{"experimentalApi":true}
+    }})).await;
+    let _: InitializeResponse = read_response_from(&mut outgoing, conn, 1).await;
+    processor
+        .connection_initialized(conn, owner.request_attestation())
+        .await;
+    send_request(
+        &processor,
+        conn,
+        &owner,
+        json!({"id":2,"method":"thread/start","params":{}}),
+    )
+    .await;
+    let thread: ThreadStartResponse = read_response_from(&mut outgoing, conn, 2).await;
+    let id = thread.thread.id;
+    let tid = codex_protocol::ThreadId::from_string(&id).expect("thread id");
+    send_request(
+        &processor,
+        conn,
+        &owner,
+        json!({"id":3, "method":"turn/start","params":{
+            "threadId":id,"input":[{"type":"text","text":"hold"}]
+        }}),
+    )
+    .await;
+    let started: TurnStartResponse = read_response_from(&mut outgoing, conn, 3).await;
+    timeout(Duration::from_secs(10), server.wait_for_request_count(1)).await?;
+
+    for (rpc, key, size) in [(4, "first", 1), (5, "second", 2), (6, "first", 2)] {
+        let mut params = json!({"threadId":id,"clientUserMessageId":key,
+            "input":[{"type":"text","text":key}]});
+        if method == "turn/steer" {
+            params["expectedTurnId"] = json!(started.turn.id);
+        }
+        send_request(
+            &processor,
+            conn,
+            &owner,
+            json!({"id":rpc,"method":method,"params":params}),
+        )
+        .await;
+        let _: serde_json::Value = read_response_from(&mut outgoing, conn, rpc).await;
+        let rows = db.thread_queue().list_page(tid, 0, 8).await?;
+        assert_eq!(rows.len(), size);
+        assert!(rows[0].payload.contains("first"));
+        if size == 2 {
+            assert!(rows[1].payload.contains("second"));
+        }
+    }
+    drop(outgoing);
+    processor.clear_runtime_references();
+    processor.shutdown_threads().await;
+    drop(release);
+    server.shutdown().await;
+    Ok(())
+}

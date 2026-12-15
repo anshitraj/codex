@@ -647,6 +647,31 @@ impl CodexThread {
         self.session.interrupted_turn().await
     }
 
+    /// Snapshot a valid destination for an acknowledgement. The follow-up itself
+    /// belongs to the queue and never mutates this turn's pending_input.
+    pub async fn remote_followup_target(&self) -> CodexResult<Option<(String, String)>> {
+        let active = self.session.active_turn.lock().await;
+        let Some(turn) = active.as_ref() else {
+            return Ok(None);
+        };
+        let Some(task) = turn.task.as_ref() else {
+            return Err(CodexErr::InvalidRequest(
+                "turn is transitioning; retry".into(),
+            ));
+        };
+        if !matches!(task.kind, crate::state::TaskKind::Regular)
+            || task.cancellation_token.is_cancelled()
+        {
+            return Err(CodexErr::InvalidRequest(
+                "turn cannot accept a follow-up".into(),
+            ));
+        }
+        Ok(Some((
+            task.turn_context.sub_id.clone(),
+            task.turn_context.root_turn_id(),
+        )))
+    }
+
     /// Returns the trusted root when the expected turn is currently active.
     pub async fn active_turn_root(&self, expected_turn_id: &str) -> Option<String> {
         let active = self.session.active_turn.lock().await;
